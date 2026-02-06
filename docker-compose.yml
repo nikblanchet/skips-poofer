@@ -7,6 +7,8 @@ services:
       - .:/project
       - build-cache:/project/firmware/build
       - components-cache:/project/firmware/managed_components
+    environment:
+      - POOFER_SKIP_CLANG_TIDY
     profiles:
       - build
 
