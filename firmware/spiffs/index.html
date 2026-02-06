@@ -15,8 +15,10 @@
       --muted: #7a8aa0;
       --gauge-bg: #1c2533;
       --gauge-fill: #3fb950;
-      --btn-up: #202a38;
-      --btn-down: #2e3b4d;
+      --region-idle: rgba(32, 42, 56, 0.8);
+      --region-stroke: rgba(44, 59, 82, 0.8);
+      --region-fire: rgba(255, 138, 0, 0.65);
+      --region-fire-stroke: rgba(255, 160, 40, 0.9);
     }
     * { box-sizing: border-box; }
     body {
@@ -38,25 +40,36 @@
     .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
     .row { display: flex; gap: 16px; align-items: stretch; }
     .gauge {
-      width: 64px; background: var(--gauge-bg); border-radius: 10px; padding: 6px; display: flex; align-items: flex-end;
+      width: 48px; background: var(--gauge-bg); border-radius: 10px; padding: 6px; display: flex; align-items: flex-end;
       border: 1px solid #243246;
     }
     .gauge-fill {
       width: 100%; border-radius: 6px; height: 100%; background: linear-gradient(180deg, #59d185, var(--gauge-fill));
       transition: height 0.08s linear;
     }
-    .control {
-      flex: 1; display: flex; flex-direction: column; gap: 12px;
+    .venn {
+      flex: 1; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: transparent; touch-action: none;
     }
-    .btn {
-      user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
-      -webkit-tap-highlight-color: transparent; touch-action: manipulation; cursor: pointer;
-      background: var(--btn-up); border: 1px solid #2c3b52; border-radius: 14px; padding: 26px 18px;
-      text-align: center; font-size: 22px; font-weight: 700; letter-spacing: 1px;
-      box-shadow: inset 0 0 18px rgba(0,0,0,0.4);
+    .venn svg { width: 100%; height: auto; display: block; }
+    .region {
+      fill: var(--region-idle); stroke: var(--region-stroke); stroke-width: 2;
+      cursor: pointer; transition: fill 0.1s, stroke 0.1s;
     }
-    .btn.active { background: var(--btn-down); color: #fff; box-shadow: inset 0 0 24px rgba(0,0,0,0.6); }
-    .meta { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+    @media (hover: hover) {
+      .region:hover { fill: rgba(46, 59, 77, 0.9); }
+    }
+    .region.firing { fill: var(--region-fire); stroke: var(--region-fire-stroke); }
+    .region.pressed { fill: var(--region-fire); stroke: var(--region-fire-stroke); }
+    .venn-label {
+      fill: var(--text); font-size: 20px; font-weight: 700; letter-spacing: 0.5px;
+      text-anchor: middle; dominant-baseline: central; pointer-events: none;
+    }
+    .venn-label-small {
+      fill: var(--muted); font-size: 14px; font-weight: 600;
+      text-anchor: middle; dominant-baseline: central; pointer-events: none;
+    }
+    .meta { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; margin-top: 12px; }
     .meta span { font-variant-numeric: tabular-nums; }
     .footer { margin-top: 12px; font-size: 12px; color: var(--muted); }
     a { color: #7fb7ff; text-decoration: none; }
@@ -65,7 +78,7 @@
 <body>
   <div class="wrap">
     <h1>Poofer Control</h1>
-    <div class="sub">Press and hold to fire. 0.25s min, 3s max.</div>
+    <div class="sub">Press and hold regions to fire. 0.25s min, 3s max.</div>
 
     <div class="status">
       <div class="dot" id="statusDot"></div>
@@ -76,13 +89,32 @@
       <div class="gauge">
         <div class="gauge-fill" id="gaugeFill"></div>
       </div>
-      <div class="control">
-        <div class="btn" id="fireBtn">FIRE</div>
-        <div class="meta">
-          <span>Held: <span id="heldMs">0</span> ms</span>
-          <span>Last: <span id="lastMs">250</span> ms</span>
-        </div>
+      <div class="venn">
+        <!--
+          Two-circle Venn diagram for 2-group solenoid control.
+          Left circle: center (140,150) r=100 — solenoids 1+2
+          Right circle: center (260,150) r=100 — solenoid 3
+          Intersection points: (200,70) and (200,230)
+        -->
+        <svg viewBox="0 0 400 300" xmlns="http://www.w3.org/2000/svg">
+          <!-- Left crescent: group 0 only (solenoids 1+2) — mask 1 -->
+          <path id="r1" class="region" d="M200 70 A100 100 0 1 0 200 230 A100 100 0 0 1 200 70 Z" />
+          <!-- Right crescent: group 1 only (solenoid 3) — mask 2 -->
+          <path id="r2" class="region" d="M200 70 A100 100 0 1 1 200 230 A100 100 0 0 0 200 70 Z" />
+          <!-- Intersection: both groups — mask 3 -->
+          <path id="r3" class="region" d="M200 70 A100 100 0 0 1 200 230 A100 100 0 0 1 200 70 Z" />
+
+          <!-- Labels -->
+          <text x="95" y="150" class="venn-label">1+2</text>
+          <text x="305" y="150" class="venn-label">3</text>
+          <text x="200" y="150" class="venn-label-small">ALL</text>
+        </svg>
       </div>
+    </div>
+
+    <div class="meta">
+      <span>Held: <span id="heldMs">0</span> ms</span>
+      <span>Last: <span id="lastMs">250</span> ms</span>
     </div>
 
     <div class="footer">
@@ -92,20 +124,24 @@
 
 <script>
 (() => {
-  const fireBtn = document.getElementById('fireBtn');
   const gaugeFill = document.getElementById('gaugeFill');
   const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
   const heldMsEl = document.getElementById('heldMs');
   const lastMsEl = document.getElementById('lastMs');
+  const regions = {
+    1: document.getElementById('r1'),
+    2: document.getElementById('r2'),
+    3: document.getElementById('r3')
+  };
 
   let ws;
-  let isDown = false;
+  let activeMask = 0;
   let pressStart = 0;
   let lastHoldMs = 250;
   let rafId = null;
   let gauge = 1.0;
-  let lastDeviceElapsed = 0;
+  let firing = [false, false];
 
   const MAX_MS = 3000;
 
@@ -119,6 +155,12 @@
     statusDot.style.background = color;
   }
 
+  function updateRegions() {
+    regions[1].classList.toggle('firing', firing[0]);
+    regions[2].classList.toggle('firing', firing[1]);
+    regions[3].classList.toggle('firing', firing[0] && firing[1]);
+  }
+
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     ws = new WebSocket(`${proto}://${location.host}/ws`);
@@ -130,6 +172,8 @@
 
     ws.onclose = () => {
       setStatus('Disconnected', '#0000ff');
+      firing = [false, false];
+      updateRegions();
       setTimeout(connect, 1000);
     };
 
@@ -138,14 +182,19 @@
         const data = JSON.parse(ev.data);
         lastHoldMs = data.last_hold_ms || lastHoldMs;
         lastMsEl.textContent = lastHoldMs;
-        lastDeviceElapsed = data.elapsed_ms || 0;
-        heldMsEl.textContent = lastDeviceElapsed;
+        heldMsEl.textContent = data.elapsed_ms || 0;
 
+        if (Array.isArray(data.firing)) {
+          firing = data.firing;
+        }
+        updateRegions();
+
+        const anyFiring = firing.some(Boolean);
         if (data.error) {
           setStatus('Error', '#e63946');
         } else if (data.connected === false) {
           setStatus('Disconnected', '#0000ff');
-        } else if (data.firing) {
+        } else if (anyFiring) {
           setStatus('Firing', '#ff8a00');
         } else if (data.ready) {
           setStatus('Ready', '#1db954');
@@ -153,7 +202,7 @@
           setStatus('Idle', '#7a8aa0');
         }
       } catch (e) {
-        // ignore
+        // ignore malformed messages
       }
     };
   }
@@ -164,7 +213,7 @@
     const startGauge = gauge;
 
     const tick = (now) => {
-      if (!isDown) return;
+      if (!activeMask) return;
       const elapsed = now - start;
       if (elapsed >= MAX_MS) {
         setGauge(0);
@@ -172,8 +221,7 @@
         startRefill(MAX_MS);
         return;
       }
-      const next = startGauge - (elapsed / MAX_MS);
-      setGauge(next);
+      setGauge(startGauge - (elapsed / MAX_MS));
       heldMsEl.textContent = Math.round(elapsed);
       rafId = requestAnimationFrame(tick);
     };
@@ -186,8 +234,7 @@
     const from = gauge;
     const dur = Math.max(10, duration);
     const tick = (now) => {
-      const elapsed = now - start;
-      const t = Math.min(1, elapsed / dur);
+      const t = Math.min(1, (now - start) / dur);
       setGauge(from + (1 - from) * t);
       if (t < 1) {
         rafId = requestAnimationFrame(tick);
@@ -202,19 +249,19 @@
     }
   }
 
-  function handleDown() {
-    if (isDown) return;
-    isDown = true;
+  function handleDown(mask) {
+    if (activeMask) return;
+    activeMask = mask;
     pressStart = performance.now();
-    fireBtn.classList.add('active');
-    send('DOWN');
+    regions[mask].classList.add('pressed');
+    send('DOWN:' + mask);
     startDrain();
   }
 
   function handleUp() {
-    if (!isDown) return;
-    isDown = false;
-    fireBtn.classList.remove('active');
+    if (!activeMask) return;
+    for (var k in regions) regions[k].classList.remove('pressed');
+    activeMask = 0;
     send('UP');
 
     const held = performance.now() - pressStart;
@@ -224,12 +271,12 @@
     startRefill(clamped);
   }
 
-  fireBtn.addEventListener('contextmenu', (e) => e.preventDefault());
-  fireBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); handleDown(); });
-  document.addEventListener('pointerup', (e) => { if (isDown) handleUp(); });
+  for (const [mask, el] of Object.entries(regions)) {
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+    el.addEventListener('pointerdown', (e) => { e.preventDefault(); handleDown(Number(mask)); });
+  }
+  document.addEventListener('pointerup', () => { if (activeMask) handleUp(); });
   document.addEventListener('pointercancel', handleUp);
-  fireBtn.addEventListener('touchstart', (e) => { e.preventDefault(); handleDown(); }, { passive: false });
-  fireBtn.addEventListener('touchend', (e) => { e.preventDefault(); handleUp(); }, { passive: false });
 
   setGauge(1.0);
   connect();

@@ -39,9 +39,31 @@
 
 #define STATUS_LED_INDEX 0
 #define SOLENOID_PIXEL_INDEX 1
-#define FIRING_PIXEL_INDEX 2
+#define SOLENOID_PIXEL_2_INDEX 2
 
 #define GPIO_NEOPIXEL GPIO_NUM_4
+
+/* -----------------------------------------------------------------------
+ * Multi-group solenoid control
+ *
+ * The WiSeFire 1.1 PCB uses each pixel as a white on/off gate
+ * (255 = open, 0 = closed).  Individual color channels are ignored;
+ * only white (R=G=B=255) activates the solenoid driver.
+ *
+ *   Pixel 1 (SOLENOID_PIXEL_INDEX):   solenoids 1 + 2  (group 0)
+ *   Pixel 2 (SOLENOID_PIXEL_2_INDEX): solenoid 3        (group 1)
+ *
+ * Groups are addressed by bitmask (bit 0 = group 0, bit 1 = group 1).
+ * WebSocket protocol: "DOWN:<mask>" where mask is 1-3, "UP" releases all.
+ * Plain "DOWN" is accepted as an alias for "DOWN:3" (all groups).
+ * Each group has independent max_hold, min_hold, and kick timers.
+ *
+ * Known limitation: press_start_us is shared across groups. If a client
+ * sends separate DOWN:1 then DOWN:2, the backup max-hold check in
+ * status_task may fire late for group 0. Per-group max_hold_timers are
+ * independent and fire correctly regardless.
+ * ----------------------------------------------------------------------- */
+#define NUM_GROUPS 2
 
 #define TAG "poofer"
 
@@ -54,15 +76,20 @@ typedef enum {
 } system_state_t;
 
 typedef struct {
-    system_state_t state;
-    bool press_active;
-    bool press_ignore_until_release;
+    bool active;
+    bool ignore_until_release;
     bool release_pending;
+    uint8_t level;
+} group_state_t;
+
+typedef struct {
+    system_state_t state;
+    group_state_t groups[NUM_GROUPS];
+    uint8_t active_mask;
     int64_t press_start_us;
     uint32_t last_hold_ms;
     int64_t last_ws_rx_us;
     bool ws_connected;
-    uint8_t solenoid_level;
     uint8_t status_r;
     uint8_t status_g;
     uint8_t status_b;
@@ -73,22 +100,30 @@ static httpd_handle_t httpd = NULL;
 static int ws_client_fd = -1;
 static runtime_state_t runtime = {
     .state = STATE_BOOT,
-    .press_active = false,
-    .press_ignore_until_release = false,
-    .release_pending = false,
+    .groups = {{false, false, false, 0}, {false, false, false, 0}},
+    .active_mask = 0,
     .press_start_us = 0,
     .last_hold_ms = MIN_HOLD_MS,
     .last_ws_rx_us = 0,
     .ws_connected = false,
-    .solenoid_level = 0,
     .status_r = 0,
     .status_g = 0,
     .status_b = 0,
 };
 static SemaphoreHandle_t state_lock;
-static esp_timer_handle_t max_hold_timer;
-static esp_timer_handle_t min_hold_timer;
-static esp_timer_handle_t solenoid_kick_timer;
+static esp_timer_handle_t max_hold_timers[NUM_GROUPS];
+static esp_timer_handle_t min_hold_timers[NUM_GROUPS];
+static esp_timer_handle_t solenoid_kick_timers[NUM_GROUPS];
+
+static void recalc_active_mask_locked(void) {
+    uint8_t mask = 0;
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        if (runtime.groups[i].active) {
+            mask |= (uint8_t)(1 << i);
+        }
+    }
+    runtime.active_mask = mask;
+}
 
 static void refresh_pixels_locked(void) {
     if (!strip) {
@@ -96,15 +131,17 @@ static void refresh_pixels_locked(void) {
     }
     led_strip_set_pixel(strip, STATUS_LED_INDEX, runtime.status_r, runtime.status_g,
                         runtime.status_b);
-    led_strip_set_pixel(strip, SOLENOID_PIXEL_INDEX, runtime.solenoid_level, runtime.solenoid_level,
-                        runtime.solenoid_level);
-    led_strip_set_pixel(strip, FIRING_PIXEL_INDEX, runtime.solenoid_level, runtime.solenoid_level,
-                        runtime.solenoid_level);
+    /* Group 0 -> pixel 1: white on/off for solenoids 1+2 */
+    led_strip_set_pixel(strip, SOLENOID_PIXEL_INDEX, runtime.groups[0].level,
+                        runtime.groups[0].level, runtime.groups[0].level);
+    /* Group 1 -> pixel 2: white on/off for solenoid 3 */
+    led_strip_set_pixel(strip, SOLENOID_PIXEL_2_INDEX, runtime.groups[1].level,
+                        runtime.groups[1].level, runtime.groups[1].level);
     led_strip_refresh(strip);
 }
 
-static void set_solenoid_level_locked(uint8_t level) {
-    runtime.solenoid_level = level;
+static void set_group_level_locked(int grp, uint8_t level) {
+    runtime.groups[grp].level = level;
     refresh_pixels_locked();
 }
 
@@ -151,7 +188,7 @@ static uint32_t clamp_hold_ms(uint32_t hold_ms) {
 }
 
 static uint32_t current_elapsed_ms_locked(void) {
-    if (!runtime.press_active) {
+    if (runtime.active_mask == 0) {
         return 0;
     }
     int64_t now = esp_timer_get_time();
@@ -167,9 +204,9 @@ static void send_state_async(void) {
         return;
     }
 
-    char payload[192];
+    char payload[256];
     bool ready = false;
-    bool firing = false;
+    bool firing[NUM_GROUPS] = {false};
     bool error = false;
     bool connected = false;
     uint32_t elapsed = 0;
@@ -177,7 +214,9 @@ static void send_state_async(void) {
 
     if (xSemaphoreTake(state_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         ready = (runtime.state == STATE_READY || runtime.state == STATE_FIRING);
-        firing = (runtime.state == STATE_FIRING);
+        for (int i = 0; i < NUM_GROUPS; i++) {
+            firing[i] = runtime.groups[i].active;
+        }
         error = (runtime.state == STATE_ERROR);
         connected = runtime.ws_connected;
         elapsed = current_elapsed_ms_locked();
@@ -186,10 +225,11 @@ static void send_state_async(void) {
     }
 
     int len = snprintf(payload, sizeof(payload),
-                       "{\"ready\":%s,\"firing\":%s,\"error\":%s,\"connected\":%s,"
+                       "{\"ready\":%s,\"firing\":[%s,%s],\"error\":%s,\"connected\":%s,"
                        "\"elapsed_ms\":%" PRIu32 ",\"last_hold_ms\":%" PRIu32 "}",
-                       ready ? "true" : "false", firing ? "true" : "false",
-                       error ? "true" : "false", connected ? "true" : "false", elapsed, last_hold);
+                       ready ? "true" : "false", firing[0] ? "true" : "false",
+                       firing[1] ? "true" : "false", error ? "true" : "false",
+                       connected ? "true" : "false", elapsed, last_hold);
     if (len <= 0 || len >= (int)sizeof(payload)) {
         return;
     }
@@ -204,36 +244,53 @@ static void send_state_async(void) {
     httpd_ws_send_frame_async(httpd, ws_client_fd, &frame);
 }
 
-static void stop_firing_locked(system_state_t next_state) {
-    runtime.press_active = false;
-    runtime.release_pending = false;
+static void stop_group_locked(int grp) {
+    runtime.groups[grp].active = false;
+    runtime.groups[grp].release_pending = false;
+    set_group_level_locked(grp, 0);
+    recalc_active_mask_locked();
+}
+
+static void stop_all_groups_locked(system_state_t next_state) {
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        runtime.groups[i].active = false;
+        runtime.groups[i].release_pending = false;
+        runtime.groups[i].level = 0;
+    }
+    runtime.active_mask = 0;
     runtime.state = next_state;
-    set_solenoid_level_locked(0);
     update_status_led_locked();
 }
 
-static void start_firing_locked(void) {
-    runtime.state = STATE_FIRING;
-    runtime.press_active = true;
-    runtime.release_pending = false;
+static void start_groups_locked(uint8_t mask) {
+    /* Known limitation: press_start_us is shared across groups. */
     runtime.press_start_us = esp_timer_get_time();
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        if (mask & (1 << i)) {
+            runtime.groups[i].active = true;
+            runtime.groups[i].release_pending = false;
+            set_group_level_locked(i, 255);
+        }
+    }
+    recalc_active_mask_locked();
+    runtime.state = STATE_FIRING;
     update_status_led_locked();
-    set_solenoid_level_locked(255);
 }
 
 static void max_hold_timer_cb(void* arg) {
-    (void)arg;
+    int grp = (int)(intptr_t)arg;
     if (xSemaphoreTake(state_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
     }
 
-    if (runtime.press_active) {
+    if (runtime.groups[grp].active) {
         runtime.last_hold_ms = MAX_HOLD_MS;
-        runtime.press_active = false;
-        runtime.press_ignore_until_release = true;
-        runtime.state = STATE_READY;
-        set_solenoid_level_locked(0);
-        update_status_led_locked();
+        runtime.groups[grp].ignore_until_release = true;
+        stop_group_locked(grp);
+        if (runtime.active_mask == 0) {
+            runtime.state = STATE_READY;
+            update_status_led_locked();
+        }
     }
 
     xSemaphoreGive(state_lock);
@@ -241,50 +298,72 @@ static void max_hold_timer_cb(void* arg) {
 }
 
 static void min_hold_timer_cb(void* arg) {
-    (void)arg;
+    int grp = (int)(intptr_t)arg;
     if (xSemaphoreTake(state_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
     }
 
-    if (runtime.press_active && runtime.release_pending) {
-        stop_firing_locked(STATE_READY);
+    if (runtime.groups[grp].active && runtime.groups[grp].release_pending) {
+        stop_group_locked(grp);
+        if (runtime.active_mask == 0) {
+            runtime.state = STATE_READY;
+            update_status_led_locked();
+        }
     }
 
     xSemaphoreGive(state_lock);
     send_state_async();
 }
 
+/* Kick timer: full power pulse then drop to hold level. Currently a no-op
+ * because SOLENOID_HOLD_LEVEL=255 matches the initial kick level.
+ * WiSeFire 1.1 uses pixel values as on/off gates, not PWM. */
 static void solenoid_kick_timer_cb(void* arg) {
-    (void)arg;
+    int grp = (int)(intptr_t)arg;
     if (xSemaphoreTake(state_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
     }
 
-    if (runtime.state == STATE_FIRING) {
-        set_solenoid_level_locked(SOLENOID_HOLD_LEVEL);
+    if (runtime.groups[grp].active) {
+        set_group_level_locked(grp, SOLENOID_HOLD_LEVEL);
     }
 
     xSemaphoreGive(state_lock);
 }
 
-static void handle_press_down(void) {
+static void handle_press_down_mask(uint8_t mask) {
     if (xSemaphoreTake(state_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
     }
 
-    if (runtime.state == STATE_ERROR || runtime.press_active ||
-        runtime.press_ignore_until_release) {
+    if (runtime.state == STATE_ERROR) {
         xSemaphoreGive(state_lock);
         return;
     }
 
-    start_firing_locked();
+    uint8_t effective = 0;
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        if ((mask & (1 << i)) && !runtime.groups[i].active &&
+            !runtime.groups[i].ignore_until_release) {
+            effective |= (uint8_t)(1 << i);
+        }
+    }
 
-    esp_timer_stop(max_hold_timer);
-    esp_timer_start_once(max_hold_timer, (uint64_t)MAX_HOLD_MS * 1000ULL);
+    if (effective == 0) {
+        xSemaphoreGive(state_lock);
+        return;
+    }
 
-    esp_timer_stop(solenoid_kick_timer);
-    esp_timer_start_once(solenoid_kick_timer, (uint64_t)SOLENOID_KICK_MS * 1000ULL);
+    start_groups_locked(effective);
+
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        if (effective & (1 << i)) {
+            esp_timer_stop(max_hold_timers[i]);
+            esp_timer_start_once(max_hold_timers[i], (uint64_t)MAX_HOLD_MS * 1000ULL);
+            esp_timer_stop(solenoid_kick_timers[i]);
+            esp_timer_start_once(solenoid_kick_timers[i], (uint64_t)SOLENOID_KICK_MS * 1000ULL);
+        }
+    }
 
     xSemaphoreGive(state_lock);
     send_state_async();
@@ -295,11 +374,11 @@ static void handle_press_up(void) {
         return;
     }
 
-    if (runtime.press_ignore_until_release) {
-        runtime.press_ignore_until_release = false;
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        runtime.groups[i].ignore_until_release = false;
     }
 
-    if (!runtime.press_active) {
+    if (runtime.active_mask == 0) {
         xSemaphoreGive(state_lock);
         return;
     }
@@ -313,18 +392,24 @@ static void handle_press_up(void) {
     runtime.last_hold_ms = clamp_hold_ms(held_ms);
 
     if (held_ms < MIN_HOLD_MS) {
-        runtime.release_pending = true;
-        esp_timer_stop(min_hold_timer);
-        esp_timer_start_once(min_hold_timer, (uint64_t)(MIN_HOLD_MS - held_ms) * 1000ULL);
+        for (int i = 0; i < NUM_GROUPS; i++) {
+            if (runtime.groups[i].active) {
+                runtime.groups[i].release_pending = true;
+                esp_timer_stop(min_hold_timers[i]);
+                esp_timer_start_once(min_hold_timers[i],
+                                     (uint64_t)(MIN_HOLD_MS - held_ms) * 1000ULL);
+            }
+        }
         xSemaphoreGive(state_lock);
         send_state_async();
         return;
     }
 
-    stop_firing_locked(STATE_READY);
-
-    esp_timer_stop(max_hold_timer);
-    esp_timer_stop(min_hold_timer);
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        esp_timer_stop(max_hold_timers[i]);
+        esp_timer_stop(min_hold_timers[i]);
+    }
+    stop_all_groups_locked(STATE_READY);
 
     xSemaphoreGive(state_lock);
     send_state_async();
@@ -346,8 +431,10 @@ static void handle_ws_message(const char* msg) {
         xSemaphoreGive(state_lock);
     }
 
-    if (strcmp(msg, "DOWN") == 0) {
-        handle_press_down();
+    if (strncmp(msg, "DOWN:", 5) == 0 && msg[5] >= '1' && msg[5] <= '3' && msg[6] == '\0') {
+        handle_press_down_mask((uint8_t)(msg[5] - '0'));
+    } else if (strcmp(msg, "DOWN") == 0) {
+        handle_press_down_mask((1 << NUM_GROUPS) - 1);
     } else if (strcmp(msg, "UP") == 0) {
         handle_press_up();
     } else if (strcmp(msg, "PING") == 0) {
@@ -700,6 +787,8 @@ static void mount_spiffs(void) {
     esp_vfs_spiffs_register(&conf);
 }
 
+/* Defense-in-depth: status_task polls every 200ms as a backup behind the
+ * per-group max_hold_timers, and runs the WebSocket watchdog. */
 static void status_task(void* arg) {
     (void)arg;
     while (true) {
@@ -707,21 +796,27 @@ static void status_task(void* arg) {
         bool should_stop = false;
         if (xSemaphoreTake(state_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
             int64_t now = esp_timer_get_time();
-            if (runtime.press_active) {
+            if (runtime.active_mask != 0) {
                 int64_t elapsed = now - runtime.press_start_us;
                 if (elapsed >= (int64_t)MAX_HOLD_MS * 1000LL) {
+                    for (int i = 0; i < NUM_GROUPS; i++) {
+                        if (runtime.groups[i].active) {
+                            runtime.groups[i].ignore_until_release = true;
+                            stop_group_locked(i);
+                        }
+                    }
                     runtime.last_hold_ms = MAX_HOLD_MS;
-                    runtime.press_active = false;
-                    runtime.press_ignore_until_release = true;
-                    runtime.state = STATE_READY;
-                    update_status_led_locked();
+                    if (runtime.active_mask == 0) {
+                        runtime.state = STATE_READY;
+                        update_status_led_locked();
+                    }
                     should_send = true;
                 }
             }
 
-            if (runtime.press_active && runtime.last_ws_rx_us != 0) {
+            if (runtime.active_mask != 0 && runtime.last_ws_rx_us != 0) {
                 if ((now - runtime.last_ws_rx_us) > 2000000) {
-                    stop_firing_locked(STATE_DISCONNECTED);
+                    stop_all_groups_locked(STATE_DISCONNECTED);
                     runtime.ws_connected = false;
                     should_stop = true;
                 }
@@ -761,7 +856,9 @@ static void init_led_strip(void) {
     };
     led_strip_new_rmt_device(&strip_config, &rmt_config, &strip);
     update_status_led_locked();
-    set_solenoid_level_locked(0);
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        set_group_level_locked(i, 0);
+    }
 }
 
 void app_main(void) {
@@ -774,23 +871,28 @@ void app_main(void) {
 
     init_led_strip();
 
-    const esp_timer_create_args_t timer_args = {
-        .callback = &max_hold_timer_cb,
-        .name = "max_hold",
-    };
-    esp_timer_create(&timer_args, &max_hold_timer);
+    for (int i = 0; i < NUM_GROUPS; i++) {
+        const esp_timer_create_args_t max_args = {
+            .callback = &max_hold_timer_cb,
+            .arg = (void*)(intptr_t)i,
+            .name = "max_hold",
+        };
+        esp_timer_create(&max_args, &max_hold_timers[i]);
 
-    const esp_timer_create_args_t min_hold_args = {
-        .callback = &min_hold_timer_cb,
-        .name = "min_hold",
-    };
-    esp_timer_create(&min_hold_args, &min_hold_timer);
+        const esp_timer_create_args_t min_args = {
+            .callback = &min_hold_timer_cb,
+            .arg = (void*)(intptr_t)i,
+            .name = "min_hold",
+        };
+        esp_timer_create(&min_args, &min_hold_timers[i]);
 
-    const esp_timer_create_args_t kick_args = {
-        .callback = &solenoid_kick_timer_cb,
-        .name = "sol_kick",
-    };
-    esp_timer_create(&kick_args, &solenoid_kick_timer);
+        const esp_timer_create_args_t kick_args = {
+            .callback = &solenoid_kick_timer_cb,
+            .arg = (void*)(intptr_t)i,
+            .name = "sol_kick",
+        };
+        esp_timer_create(&kick_args, &solenoid_kick_timers[i]);
+    }
 
     mount_spiffs();
     wifi_init_ap_sta();
